@@ -7,9 +7,14 @@ import shutil
 import subprocess
 import sys
 import threading
-import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+except ImportError:  # pragma: no cover - headless environments without python3-tk
+    tk = None  # type: ignore[assignment]
+    messagebox = None  # type: ignore[assignment]
+    ttk = None  # type: ignore[assignment]
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -33,8 +38,6 @@ def _bundle_root() -> Path:
 
 
 def _default_install_dir() -> Path:
-    if Path("A:/").exists():
-        return Path("A:/minecraft/mc-gdrive-backup")
     local = os.environ.get("LOCALAPPDATA", str(Path.home()))
     return Path(local) / "mcBackup"
 
@@ -97,23 +100,35 @@ def _find_real_python() -> tuple[str, str] | None:
     return None
 
 
-def _create_desktop_shortcut(install_dir: Path) -> None:
-    bat = install_dir / "Start Backup Manager.bat"
-    ico = install_dir / "assets" / "logo.ico"
+def _build_shortcut_command(install_dir: Path) -> tuple[list[str], dict[str, str]]:
+    bat = str(install_dir / "Start Backup Manager.bat")
+    ico = str(install_dir / "assets" / "logo.ico")
     ps = (
         '$desktop = [Environment]::GetFolderPath("Desktop");'
         '$lnk = Join-Path $desktop "mcBackup.lnk";'
         '$wsh = New-Object -ComObject WScript.Shell;'
         '$sc = $wsh.CreateShortcut($lnk);'
-        f'$sc.TargetPath = "{bat}";'
-        f'$sc.WorkingDirectory = "{install_dir}";'
-        f'$sc.IconLocation = "{ico}";'
+        '$sc.TargetPath = $env:MCBACKUP_SHORTCUT_BAT;'
+        '$sc.WorkingDirectory = $env:MCBACKUP_SHORTCUT_DIR;'
+        '$sc.IconLocation = $env:MCBACKUP_SHORTCUT_ICO;'
         '$sc.Description = "mcBackup - Minecraft Google Drive Auto-Backup";'
         '$sc.Save()'
     )
+    env = {
+        **os.environ,
+        "MCBACKUP_SHORTCUT_BAT": bat,
+        "MCBACKUP_SHORTCUT_DIR": str(install_dir),
+        "MCBACKUP_SHORTCUT_ICO": ico,
+    }
+    return ["powershell", "-NoProfile", "-Command", ps], env
+
+
+def _create_desktop_shortcut(install_dir: Path) -> None:
+    cmd, env = _build_shortcut_command(install_dir)
     subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps],
+        cmd,
         capture_output=True,
+        env=env,
         creationflags=CREATE_NO_WINDOW,
     )
 

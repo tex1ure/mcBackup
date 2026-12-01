@@ -30,6 +30,8 @@ from config import (
     load_config,
     load_state,
     save_config,
+    validate_gdrive_folder,
+    validate_rclone_remote,
 )
 from startup import (
     install_startup,
@@ -44,6 +46,11 @@ from worlds import DiscoveredWorld, discover_worlds, is_valid_world_dir
 
 def connect_google_drive_interactive(cfg: BackupConfig) -> tuple[bool, str]:
     """Launch rclone OAuth setup so the user can sign in with Google in their browser."""
+    try:
+        remote_name = validate_rclone_remote(cfg.rclone_remote)
+    except ValueError as exc:
+        return False, str(exc)
+
     rclone = find_rclone(cfg.rclone_path)
     if not rclone:
         return False, "rclone.exe not found. Please install rclone first."
@@ -56,7 +63,7 @@ def connect_google_drive_interactive(cfg: BackupConfig) -> tuple[bool, str]:
                 rclone,
                 "config",
                 "create",
-                cfg.rclone_remote,
+                remote_name,
                 "drive",
                 "scope=drive",
                 "config_is_local=true",
@@ -292,8 +299,19 @@ class BackupManagerGUI:
             messagebox.showerror("Invalid Number", "Keep Latest N Backups must be a positive integer.")
             return False
 
-        self.cfg.rclone_remote = self.remote_var.get().strip() or "gdrive"
-        self.cfg.gdrive_folder = self.folder_var.get().strip() or "MinecraftBackups"
+        raw_remote = self.remote_var.get().strip() or "gdrive"
+        raw_folder = self.folder_var.get().strip() or "MinecraftBackups"
+        try:
+            safe_remote = validate_rclone_remote(raw_remote)
+            safe_folder = validate_gdrive_folder(raw_folder)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Backup Settings", str(exc))
+            return False
+
+        self.cfg.rclone_remote = safe_remote
+        self.cfg.gdrive_folder = safe_folder
+        self.remote_var.set(safe_remote)
+        self.folder_var.set(safe_folder)
         self.cfg.max_local_backups = keep_n
         self.cfg.max_remote_backups = keep_n
         self.cfg.notify_on_backup = bool(self.notify_var.get())
@@ -698,7 +716,7 @@ def run_cli(args: argparse.Namespace) -> int:
             return 1
         exit_code = 0
         for wp in cfg.selected_worlds:
-            res = backup_world(wp, cfg, reason="cli_manual", force=True, skip_upload=args.local_only)
+            res = backup_world(wp, cfg, reason="cli_manual", force=True, local_only=args.local_only)
             print(res.message)
             if not res.zip_path:
                 exit_code = 1

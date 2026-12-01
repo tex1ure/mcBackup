@@ -30,6 +30,41 @@ if sys.platform == "win32":
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     ERROR_ALREADY_EXISTS = 183
 
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    user32.ShutdownBlockReasonCreate.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.ShutdownBlockReasonCreate.restype = wintypes.BOOL
+    user32.ShutdownBlockReasonDestroy.argtypes = [wintypes.HWND]
+    user32.ShutdownBlockReasonDestroy.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+
 
 class WorldWatcher:
     def __init__(self) -> None:
@@ -187,11 +222,19 @@ def _run_win32_shutdown_listener(watcher: WorldWatcher) -> None:
         wc.lpfnWndProc = proc_ref
         wc.hInstance = hinst
         wc.lpszClassName = class_name
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
         user32.RegisterClassW(ctypes.byref(wc))
 
         hwnd = user32.CreateWindowExW(
             0, class_name, "MCGDriveBackupListener", 0, 0, 0, 0, 0, None, None, hinst, None
         )
+        if not hwnd:
+            watcher.logger.warning(
+                "Win32 shutdown listener could not create hidden window (error %d)",
+                ctypes.get_last_error(),
+            )
+            return
         msg = wintypes.MSG()
         while not watcher.stop_event.is_set():
             ret = user32.GetMessageW(ctypes.byref(msg), hwnd, 0, 0)
@@ -200,7 +243,7 @@ def _run_win32_shutdown_listener(watcher: WorldWatcher) -> None:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     except Exception:
-        pass
+        watcher.logger.exception("Win32 shutdown listener encountered an error")
 
 
 def main() -> int:

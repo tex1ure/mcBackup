@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 *.exe
+mcBackup-Windows.bat
 mcBackup-Linux.sh
 mcBackup-macOS.command
 data/

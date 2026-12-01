@@ -43,6 +43,9 @@ class DiscoveredWorld:
         return f"{mb:.1f} MB"
 
 
+MAX_NBT_DEPTH = 64
+
+
 def _read_nbt_level_name(level_dat_path: Path) -> str:
     """Extract Data.LevelName from a gzipped Java Edition level.dat file."""
     if not level_dat_path.is_file():
@@ -50,11 +53,17 @@ def _read_nbt_level_name(level_dat_path: Path) -> str:
     try:
         with gzip.open(level_dat_path, "rb") as fh:
             data = fh.read(256 * 1024)
-    except OSError:
+    except (OSError, EOFError):
         return ""
 
     idx = 0
     length = len(data)
+
+    def advance(n: int) -> None:
+        nonlocal idx
+        if n < 0 or idx + n > length:
+            raise EOFError("NBT payload out of bounds")
+        idx += n
 
     def read_u8() -> int:
         nonlocal idx
@@ -62,14 +71,6 @@ def _read_nbt_level_name(level_dat_path: Path) -> str:
             raise EOFError
         val = data[idx]
         idx += 1
-        return val
-
-    def read_i16() -> int:
-        nonlocal idx
-        if idx + 2 > length:
-            raise EOFError
-        val = struct.unpack_from(">h", data, idx)[0]
-        idx += 2
         return val
 
     def read_u16() -> int:
@@ -99,30 +100,49 @@ def _read_nbt_level_name(level_dat_path: Path) -> str:
 
     fixed_sizes = {1: 1, 2: 2, 3: 4, 4: 8, 5: 4, 6: 8}
 
-    def skip_payload(tag_type: int) -> None:
-        nonlocal idx
+    def skip_payload(tag_type: int, depth: int = 0) -> None:
+        if depth > MAX_NBT_DEPTH:
+            raise ValueError("NBT nesting depth exceeded")
         if tag_type in fixed_sizes:
-            idx += fixed_sizes[tag_type]
+            advance(fixed_sizes[tag_type])
         elif tag_type == 7:  # Byte Array
-            idx += read_i32()
+            count = read_i32()
+            if count < 0:
+                raise ValueError("Negative NBT byte array length")
+            advance(count)
         elif tag_type == 8:  # String
-            idx += read_u16()
+            advance(read_u16())
         elif tag_type == 9:  # List
             elem_type = read_u8()
             count = read_i32()
-            for _ in range(max(0, count)):
-                skip_payload(elem_type)
+            if count < 0:
+                raise ValueError("Negative NBT list length")
+            if elem_type == 0:
+                if count > 0:
+                    raise ValueError("Non-empty NBT list of TAG_End")
+                return
+            if elem_type in fixed_sizes:
+                advance(count * fixed_sizes[elem_type])
+                return
+            for _ in range(count):
+                skip_payload(elem_type, depth + 1)
         elif tag_type == 10:  # Compound
             while True:
                 t = read_u8()
                 if t == 0:
                     break
                 _ = read_str()
-                skip_payload(t)
+                skip_payload(t, depth + 1)
         elif tag_type == 11:  # Int Array
-            idx += read_i32() * 4
+            count = read_i32()
+            if count < 0:
+                raise ValueError("Negative NBT int array length")
+            advance(count * 4)
         elif tag_type == 12:  # Long Array
-            idx += read_i32() * 8
+            count = read_i32()
+            if count < 0:
+                raise ValueError("Negative NBT long array length")
+            advance(count * 8)
         else:
             raise ValueError(f"Unknown NBT tag {tag_type}")
 
@@ -144,10 +164,10 @@ def _read_nbt_level_name(level_dat_path: Path) -> str:
                     inner_name = read_str()
                     if inner_t == 8 and inner_name == "LevelName":
                         return read_str()
-                    skip_payload(inner_t)
+                    skip_payload(inner_t, 1)
                 return ""
-            skip_payload(t)
-    except (EOFError, ValueError, struct.error):
+            skip_payload(t, 1)
+    except (EOFError, ValueError, struct.error, RecursionError):
         return ""
     return ""
 

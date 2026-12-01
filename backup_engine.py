@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from config import (
@@ -22,10 +24,19 @@ from config import (
     load_config,
     load_state,
     save_state,
+    validate_gdrive_folder,
+    validate_rclone_remote,
+    validate_single_path_segment,
 )
 from lock_detect import compute_world_fingerprint, is_world_locked
 
 CREATE_NO_WINDOW = 0x08000000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+MAX_LOG_BYTES = 2 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
+MAX_RESTORE_FILES = 100_000
+MAX_RESTORE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GiB
+DISK_SPACE_BUFFER_BYTES = 50 * 1024 * 1024  # 50 MiB
 
 
 def _popen_kwargs() -> dict:
@@ -40,7 +51,12 @@ def get_logger(name: str = "mc_backup") -> logging.Logger:
     logger.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
 
-    fh = logging.FileHandler(LOGS_DIR / "backup.log", encoding="utf-8")
+    fh = RotatingFileHandler(
+        LOGS_DIR / "backup.log",
+        maxBytes=MAX_LOG_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     fh.setFormatter(fmt)
     logger.addHandler(fh)
 
@@ -53,45 +69,67 @@ def get_logger(name: str = "mc_backup") -> logging.Logger:
 def safe_world_slug(world_path: str | Path) -> str:
     name = Path(world_path).name
     cleaned = re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" .")
-    return cleaned or "MinecraftWorld"
+    if not cleaned or cleaned in (".", ".."):
+        return "MinecraftWorld"
+    return cleaned
 
 
-def send_windows_notification(title: str, message: str) -> None:
-    """Best-effort desktop notification on Windows, macOS, or Linux."""
-    if sys.platform == "darwin":
-        try:
-            script = f'display notification "{message.replace(chr(34), "")}" with title "{title.replace(chr(34), "")}"'
-            subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
-        return
+def _build_notification_command(
+    title: str,
+    message: str,
+    platform: str | None = None,
+) -> tuple[list[str] | None, dict[str, str] | None]:
+    """Build a parameterized desktop notification command with zero string interpolation."""
+    plat = platform or sys.platform
+    clean_title = (title or "").replace("\x00", "")
+    clean_msg = (message or "").replace("\x00", "")
 
-    if sys.platform != "win32":
-        if shutil.which("notify-send"):
-            try:
-                subprocess.Popen(["notify-send", title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except OSError:
-                pass
-        return
+    if plat == "darwin":
+        script = (
+            "on run argv\n"
+            "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+            "end run"
+        )
+        return ["osascript", "-e", script, "--", clean_title, clean_msg], None
 
-    safe_title = title.replace("'", "''")
-    safe_msg = message.replace("'", "''")
+    if plat != "win32":
+        return ["notify-send", "--", clean_title, clean_msg], None
+
     ps_script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
         "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null;"
+        "$title = [System.Security.SecurityElement]::Escape($env:MCBACKUP_TOAST_TITLE);"
+        "$msg = [System.Security.SecurityElement]::Escape($env:MCBACKUP_TOAST_MSG);"
         "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-        f"$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{safe_title}</text><text id=\"2\">{safe_msg}</text></binding></visual></toast>');"
+        "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">' + $title + '</text><text id=\"2\">' + $msg + '</text></binding></visual></toast>');"
         "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
         "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe');"
         "$notifier.Show($toast);"
     )
+    env = {
+        **os.environ,
+        "MCBACKUP_TOAST_TITLE": clean_title,
+        "MCBACKUP_TOAST_MSG": clean_msg,
+    }
+    return ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script], env
+
+
+def send_windows_notification(title: str, message: str) -> None:
+    """Best-effort desktop notification on Windows, macOS, or Linux."""
+    cmd, env = _build_notification_command(title, message)
+    if not cmd:
+        return
+    if sys.platform not in ("win32", "darwin") and not shutil.which("notify-send"):
+        return
     try:
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        kwargs: dict = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
             **_popen_kwargs(),
-        )
+        }
+        if env is not None:
+            kwargs["env"] = env
+        subprocess.Popen(cmd, **kwargs)
     except OSError:
         pass
 
@@ -99,6 +137,11 @@ def send_windows_notification(title: str, message: str) -> None:
 def check_rclone_status(cfg: BackupConfig | None = None) -> tuple[bool, str]:
     """Return (ready, status_message) for rclone and the configured Google Drive remote."""
     cfg = cfg or load_config()
+    try:
+        remote_name = validate_rclone_remote(cfg.rclone_remote)
+    except ValueError as exc:
+        return False, str(exc)
+
     rclone = find_rclone(cfg.rclone_path)
     if not rclone:
         return False, "rclone not installed"
@@ -118,19 +161,19 @@ def check_rclone_status(cfg: BackupConfig | None = None) -> tuple[bool, str]:
         return False, (res.stderr or res.stdout).strip() or "rclone failed"
 
     remotes = [line.strip().rstrip(":") for line in res.stdout.splitlines() if line.strip()]
-    if cfg.rclone_remote not in remotes:
-        return False, f"Remote '{cfg.rclone_remote}' not configured yet"
+    if remote_name not in remotes:
+        return False, f"Remote '{remote_name}' not configured yet"
 
     try:
         probe = subprocess.run(
-            [rclone, "about", f"{cfg.rclone_remote}:", "--json"],
+            [rclone, "about", f"{remote_name}:", "--json"],
             capture_output=True,
             text=True,
             timeout=15,
             **_popen_kwargs(),
         )
         if probe.returncode == 0:
-            return True, f"Connected ({cfg.rclone_remote}:)"
+            return True, f"Connected ({remote_name}:)"
         err = (probe.stderr or probe.stdout).strip()
         return False, f"Auth check failed: {err[:140]}"
     except subprocess.TimeoutExpired:
@@ -147,28 +190,93 @@ class BackupResult:
     message: str
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symlink or Windows reparse point/junction."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _ensure_disk_space(target_dir: Path, required_bytes: int, action: str) -> None:
+    """Verify sufficient free disk space before writing or extracting archives."""
+    probe = target_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return
+    needed = max(0, required_bytes) + DISK_SPACE_BUFFER_BYTES
+    if usage.free < needed:
+        free_mb = usage.free / (1024 * 1024)
+        need_mb = needed / (1024 * 1024)
+        raise OSError(
+            f"Insufficient free disk space while {action}: {free_mb:.1f} MB available, {need_mb:.1f} MB required."
+        )
+
+
 def _create_world_zip(world_dir: Path, dest_zip: Path, logger: logging.Logger) -> None:
+    world_root = world_dir.resolve()
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = dest_zip.with_suffix(".zip.tmp")
     if tmp_zip.exists():
         tmp_zip.unlink()
 
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for dirpath, _, filenames in os.walk(world_dir):
-            for fname in filenames:
-                if fname.endswith(".tmp"):
+    files_to_pack: list[tuple[Path, Path]] = []
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(world_root, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames if not _is_reparse_or_symlink(Path(dirpath) / d)
+        ]
+        for fname in filenames:
+            if fname.endswith(".tmp"):
+                continue
+            full = Path(dirpath) / fname
+            if _is_reparse_or_symlink(full):
+                logger.warning("Skipped symlink/reparse point while zipping %s: %s", world_root.name, full)
+                continue
+            try:
+                resolved = full.resolve()
+                if not resolved.is_relative_to(world_root):
+                    logger.warning("Skipped out-of-tree file while zipping %s: %s", world_root.name, full)
                     continue
-                full = Path(dirpath) / fname
-                rel = full.relative_to(world_dir)
+                total_bytes += os.lstat(full).st_size
+            except OSError:
+                continue
+            rel = full.relative_to(world_root)
+            files_to_pack.append((full, rel))
+
+    _ensure_disk_space(dest_zip.parent, total_bytes, "creating backup archive")
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for full, rel in files_to_pack:
                 try:
-                    zf.write(full, arcname=str(rel))
+                    zf.write(full, arcname=rel.as_posix())
                 except PermissionError:
-                    if fname == "session.lock":
-                        logger.debug("Skipped locked session.lock while zipping %s", world_dir)
+                    if full.name == "session.lock":
+                        logger.debug("Skipped locked session.lock while zipping %s", world_root)
                         continue
                     raise
 
-    os.replace(tmp_zip, dest_zip)
+        with zipfile.ZipFile(tmp_zip, "r") as verify_zf:
+            bad_member = verify_zf.testzip()
+            if bad_member is not None:
+                raise zipfile.BadZipFile(f"Corrupted member detected in newly created archive: {bad_member}")
+
+        os.replace(tmp_zip, dest_zip)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
 
 
 def _upload_zip_to_drive(
@@ -178,7 +286,16 @@ def _upload_zip_to_drive(
     remote_dir: str,
     logger: logging.Logger,
 ) -> tuple[bool, str]:
-    remote_target = f"{remote_name}:{remote_dir.strip('/')}/{local_zip.parent.name}/{local_zip.name}"
+    try:
+        safe_remote = validate_rclone_remote(remote_name)
+        safe_folder = validate_gdrive_folder(remote_dir)
+        safe_slug = validate_single_path_segment(local_zip.parent.name, "world_slug")
+        safe_zip = validate_single_path_segment(local_zip.name, "zip_name")
+    except ValueError as exc:
+        logger.error("Invalid upload path parameters: %s", exc)
+        return False, str(exc)
+
+    remote_target = f"{safe_remote}:{safe_folder}/{safe_slug}/{safe_zip}"
     try:
         res = subprocess.run(
             [
@@ -239,7 +356,14 @@ def _prune_remote_backups(
 ) -> None:
     if max_keep <= 0:
         return
-    remote_dir = f"{remote_name}:{remote_folder.strip('/')}/{world_slug}"
+    try:
+        safe_remote = validate_rclone_remote(remote_name)
+        safe_folder = validate_gdrive_folder(remote_folder)
+        safe_slug = validate_single_path_segment(world_slug, "world_slug")
+    except ValueError as exc:
+        logger.warning("Skipped remote prune due to invalid config/slug: %s", exc)
+        return
+    remote_dir = f"{safe_remote}:{safe_folder}/{safe_slug}"
     try:
         res = subprocess.run(
             [rclone, "lsf", "--files-only", remote_dir],
@@ -259,15 +383,20 @@ def _prune_remote_backups(
         if excess <= 0:
             return
         for old_name in files[:excess]:
+            try:
+                safe_old = validate_single_path_segment(old_name, "zip_name")
+            except ValueError:
+                logger.warning("Skipped unsafe remote filename during prune: %r", old_name)
+                continue
             del_res = subprocess.run(
-                [rclone, "deletefile", f"{remote_dir}/{old_name}"],
+                [rclone, "deletefile", f"{remote_dir}/{safe_old}"],
                 capture_output=True,
                 text=True,
                 timeout=60,
                 **_popen_kwargs(),
             )
             if del_res.returncode == 0:
-                logger.info("Pruned old Drive backup: %s/%s", world_slug, old_name)
+                logger.info("Pruned old Drive backup: %s/%s", safe_slug, safe_old)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("Remote prune failed for %s: %s", world_slug, exc)
 
@@ -324,6 +453,7 @@ def backup_world(
     reason: str = "manual",
     force: bool = False,
     skip_upload: bool = False,
+    local_only: bool = False,
     progress_cb: Callable[[str], None] | None = None,
 ) -> BackupResult:
     """Create a timestamped zip backup of a world, upload to Drive, and prune old copies."""
@@ -376,10 +506,10 @@ def backup_world(
     }
 
     uploaded = False
-    upload_msg = "saved locally (upload skipped)"
+    upload_msg = "saved locally (local-only)" if local_only else "saved locally (upload deferred)"
     rclone = find_rclone(cfg.rclone_path)
 
-    if not skip_upload:
+    if not skip_upload and not local_only:
         if rclone:
             if progress_cb:
                 progress_cb(f"Uploading {zip_path.name} ({size_mb:.1f} MB) to Google Drive...")
@@ -410,7 +540,7 @@ def backup_world(
             state.setdefault("pending_uploads", []).append(
                 {"zip_path": str(zip_path), "world_slug": slug, "created_at": stamp}
             )
-    else:
+    elif skip_upload and not local_only:
         state.setdefault("pending_uploads", []).append(
             {"zip_path": str(zip_path), "world_slug": slug, "created_at": stamp}
         )
@@ -424,7 +554,7 @@ def backup_world(
     }
     _prune_local_backups(dest_dir, cfg.max_local_backups, pending_set, logger)
 
-    if not skip_upload and uploaded:
+    if not skip_upload and not local_only and uploaded:
         flush_pending_uploads(cfg, logger)
 
     summary = f"Backed up {wpath.name} ({size_mb:.1f} MB) — {upload_msg}"
@@ -447,11 +577,17 @@ class RestoreResult:
 def list_remote_worlds(cfg: BackupConfig | None = None) -> tuple[bool, list[str], str]:
     """List world folder slugs present under the configured Google Drive backup folder."""
     cfg = cfg or load_config()
+    try:
+        safe_remote = validate_rclone_remote(cfg.rclone_remote)
+        safe_folder = validate_gdrive_folder(cfg.gdrive_folder)
+    except ValueError as exc:
+        return False, [], str(exc)
+
     rclone = find_rclone(cfg.rclone_path)
     if not rclone:
         return False, [], "rclone not found"
 
-    remote_root = f"{cfg.rclone_remote}:{cfg.gdrive_folder.strip('/')}"
+    remote_root = f"{safe_remote}:{safe_folder}"
     try:
         res = subprocess.run(
             [rclone, "lsf", "--dirs-only", remote_root],
@@ -463,11 +599,16 @@ def list_remote_worlds(cfg: BackupConfig | None = None) -> tuple[bool, list[str]
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
             return False, [], err
-        folders = sorted(
-            line.strip().rstrip("/")
-            for line in res.stdout.splitlines()
-            if line.strip()
-        )
+        folders = []
+        for line in res.stdout.splitlines():
+            cand = line.strip().rstrip("/")
+            if not cand:
+                continue
+            try:
+                folders.append(validate_single_path_segment(cand, "world_slug"))
+            except ValueError:
+                continue
+        folders.sort()
         return True, folders, ""
     except (OSError, subprocess.SubprocessError) as exc:
         return False, [], str(exc)
@@ -479,11 +620,18 @@ def list_remote_backups(
 ) -> tuple[bool, list[str], str]:
     """List backup .zip filenames in Google Drive for a world slug (newest first)."""
     cfg = cfg or load_config()
+    try:
+        safe_remote = validate_rclone_remote(cfg.rclone_remote)
+        safe_folder = validate_gdrive_folder(cfg.gdrive_folder)
+        safe_slug = validate_single_path_segment(world_slug, "world_slug")
+    except ValueError as exc:
+        return False, [], str(exc)
+
     rclone = find_rclone(cfg.rclone_path)
     if not rclone:
         return False, [], "rclone not found"
 
-    remote_dir = f"{cfg.rclone_remote}:{cfg.gdrive_folder.strip('/')}/{world_slug}"
+    remote_dir = f"{safe_remote}:{safe_folder}/{safe_slug}"
     try:
         res = subprocess.run(
             [rclone, "lsf", "--files-only", remote_dir],
@@ -495,14 +643,16 @@ def list_remote_backups(
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
             return False, [], err
-        zips = sorted(
-            (
-                line.strip()
-                for line in res.stdout.splitlines()
-                if line.strip().lower().endswith(".zip")
-            ),
-            reverse=True,
-        )
+        zips = []
+        for line in res.stdout.splitlines():
+            cand = line.strip()
+            if not cand or not cand.lower().endswith(".zip"):
+                continue
+            try:
+                zips.append(validate_single_path_segment(cand, "zip_name"))
+            except ValueError:
+                continue
+        zips.sort(reverse=True)
         return True, zips, ""
     except (OSError, subprocess.SubprocessError) as exc:
         return False, [], str(exc)
@@ -517,7 +667,17 @@ def _download_zip_from_drive(
     dest_zip: Path,
     logger: logging.Logger,
 ) -> tuple[bool, str]:
-    remote_src = f"{remote_name}:{remote_folder.strip('/')}/{world_slug}/{zip_name}"
+    try:
+        safe_remote = validate_rclone_remote(remote_name)
+        safe_folder = validate_gdrive_folder(remote_folder)
+        safe_slug = validate_single_path_segment(world_slug, "world_slug")
+        safe_zip = validate_single_path_segment(zip_name, "zip_name")
+        if not safe_zip.lower().endswith(".zip"):
+            raise ValueError("Invalid zip_name: must end with '.zip'.")
+    except ValueError as exc:
+        return False, str(exc)
+
+    remote_src = f"{safe_remote}:{safe_folder}/{safe_slug}/{safe_zip}"
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = dest_zip.with_suffix(".zip.dl_tmp")
     if tmp_zip.exists():
@@ -552,14 +712,71 @@ def _download_zip_from_drive(
         return False, str(exc)
 
 
-def _safe_extract_zip(zip_path: Path, staging_dir: Path) -> None:
+def _safe_extract_zip(
+    zip_path: Path,
+    staging_dir: Path,
+    *,
+    max_files: int = MAX_RESTORE_FILES,
+    max_bytes: int = MAX_RESTORE_BYTES,
+) -> None:
     staging_root = staging_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            dest_path = (staging_root / member.filename).resolve()
-            if dest_path != staging_root and staging_root not in dest_path.parents:
-                raise ValueError(f"Unsafe zip member path: {member.filename}")
-        zf.extractall(staging_root)
+        bad_member = zf.testzip()
+        if bad_member is not None:
+            raise ValueError(f"Corrupted archive member: {bad_member}")
+
+        members = zf.infolist()
+        if len(members) > max_files:
+            raise ValueError(f"Archive contains too many entries ({len(members)} > {max_files}).")
+
+        declared_total = 0
+        validated: list[tuple[zipfile.ZipInfo, Path]] = []
+        for member in members:
+            raw_name = member.filename
+            if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+                raise ValueError(f"Unsafe zip member path: {raw_name}")
+            posix_path = PurePosixPath(raw_name)
+            if posix_path.is_absolute() or any(part in ("..", "") for part in posix_path.parts):
+                raise ValueError(f"Unsafe zip member path: {raw_name}")
+            if posix_path.parts and ":" in posix_path.parts[0]:
+                raise ValueError(f"Unsafe zip member path: {raw_name}")
+
+            unix_mode = (member.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise ValueError(f"Symlink entry not permitted in backup archive: {raw_name}")
+
+            dest_path = (staging_root / Path(*posix_path.parts)).resolve()
+            if dest_path != staging_root and not dest_path.is_relative_to(staging_root):
+                raise ValueError(f"Unsafe zip member path: {raw_name}")
+
+            if member.file_size < 0:
+                raise ValueError(f"Invalid member size in archive: {raw_name}")
+            declared_total += member.file_size
+            if declared_total > max_bytes:
+                raise ValueError(
+                    f"Archive uncompressed size exceeds limit ({declared_total} > {max_bytes} bytes)."
+                )
+            validated.append((member, dest_path))
+
+        _ensure_disk_space(staging_root, declared_total, "extracting backup archive")
+
+        written_total = 0
+        for member, dest_path in validated:
+            if member.is_dir():
+                dest_path.mkdir(parents=True, exist_ok=True)
+                continue
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src, open(dest_path, "wb") as dst:
+                while True:
+                    chunk = src.read(64 * 1024)
+                    if not chunk:
+                        break
+                    written_total += len(chunk)
+                    if written_total > max_bytes:
+                        raise ValueError(
+                            f"Archive actual extracted size exceeds limit ({written_total} > {max_bytes} bytes)."
+                        )
+                    dst.write(chunk)
 
 
 def restore_world_from_drive(
@@ -575,34 +792,50 @@ def restore_world_from_drive(
     logger = get_logger()
     target = Path(target_world_dir).resolve()
 
+    try:
+        safe_slug = validate_single_path_segment(world_slug, "world_slug")
+        safe_zip = validate_single_path_segment(zip_name, "zip_name")
+        if not safe_zip.lower().endswith(".zip"):
+            raise ValueError("Invalid zip_name: backup filename must end with '.zip'.")
+    except ValueError as exc:
+        msg = f"Invalid restore parameters: {exc}"
+        logger.error(msg)
+        return RestoreResult(False, str(target), "", msg)
+
+    backups_root = cfg.resolved_backups_dir()
+    local_zip = (backups_root / safe_slug / safe_zip).resolve()
+    if not local_zip.is_relative_to(backups_root):
+        msg = f"Unsafe backup path outside backups directory: {safe_slug}/{safe_zip}"
+        logger.error(msg)
+        return RestoreResult(False, str(target), "", msg)
+
     if target.exists() and is_world_locked(target):
         msg = f"Cannot restore while '{target.name}' is open in Minecraft. Please Save & Quit first."
         logger.warning(msg)
         return RestoreResult(False, str(target), "", msg)
 
-    local_zip = cfg.resolved_backups_dir() / world_slug / zip_name
     if not local_zip.is_file() or local_zip.stat().st_size == 0:
         rclone = find_rclone(cfg.rclone_path)
         if not rclone:
             return RestoreResult(False, str(target), "", "rclone not found; cannot download backup.")
         if progress_cb:
-            progress_cb(f"Downloading {zip_name} from Google Drive...")
+            progress_cb(f"Downloading {safe_zip} from Google Drive...")
         ok, detail = _download_zip_from_drive(
             rclone,
             cfg.rclone_remote,
             cfg.gdrive_folder,
-            world_slug,
-            zip_name,
+            safe_slug,
+            safe_zip,
             local_zip,
             logger,
         )
         if not ok:
-            msg = f"Failed to download {zip_name}: {detail}"
+            msg = f"Failed to download {safe_zip}: {detail}"
             logger.error(msg)
             return RestoreResult(False, str(target), "", msg)
     else:
         if progress_cb:
-            progress_cb(f"Using cached {zip_name}...")
+            progress_cb(f"Using cached {safe_zip}...")
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -610,7 +843,7 @@ def restore_world_from_drive(
     old_backup_dir = target.parent / f".mcbackup_old_{stamp}"
 
     if progress_cb:
-        progress_cb(f"Extracting and verifying {zip_name}...")
+        progress_cb(f"Extracting and verifying {safe_zip}...")
     try:
         staging_dir.mkdir(parents=True, exist_ok=True)
         _safe_extract_zip(local_zip, staging_dir)
@@ -618,7 +851,7 @@ def restore_world_from_drive(
             raise ValueError("Archive does not contain level.dat or levelname.txt at root.")
     except Exception as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
-        msg = f"Invalid backup archive '{zip_name}': {exc}"
+        msg = f"Invalid backup archive '{safe_zip}': {exc}"
         logger.error(msg)
         return RestoreResult(False, str(target), "", msg)
 
@@ -626,7 +859,12 @@ def restore_world_from_drive(
     if target.exists():
         if progress_cb:
             progress_cb("Creating safety snapshot of current world...")
-        safety_zip = cfg.resolved_backups_dir() / "_pre_restore" / f"{world_slug}_pre_restore_{stamp}.zip"
+        safety_zip = (backups_root / "_pre_restore" / f"{safe_slug}_pre_restore_{stamp}.zip").resolve()
+        if not safety_zip.is_relative_to(backups_root):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            msg = "Unsafe pre-restore safety snapshot path."
+            logger.error(msg)
+            return RestoreResult(False, str(target), "", msg)
         try:
             _create_world_zip(target, safety_zip, logger)
             safety_zip_path = str(safety_zip)

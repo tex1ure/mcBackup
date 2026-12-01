@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,6 +16,52 @@ CONFIG_PATH = DATA_DIR / "config.json"
 STATE_PATH = DATA_DIR / "state.json"
 LOGS_DIR = DATA_DIR / "logs"
 DEFAULT_BACKUPS_DIR = DATA_DIR / "backups"
+
+_RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_VALID_RCLONE_NAMES = frozenset({"rclone", "rclone.exe"})
+
+
+def validate_rclone_remote(remote: str) -> str:
+    """Validate an rclone remote name to block CLI flag or remote-path injection."""
+    cleaned = (remote or "").strip()
+    if not _RCLONE_REMOTE_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Invalid rclone remote name. Use 1-64 letters, digits, '_' or '-', starting with a letter or digit."
+        )
+    return cleaned
+
+
+def validate_gdrive_folder(folder: str) -> str:
+    """Validate a relative Google Drive folder path to prevent root targeting or traversal."""
+    raw = (folder or "").strip()
+    if not raw or "\x00" in raw or "\\" in raw or ":" in raw:
+        raise ValueError("Invalid Google Drive folder path.")
+    if any(ord(ch) < 32 for ch in raw):
+        raise ValueError("Invalid Google Drive folder path.")
+    stripped = raw.strip("/")
+    if not stripped:
+        raise ValueError("Google Drive folder cannot be empty or root '/'.")
+    parts = stripped.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ValueError("Google Drive folder cannot contain empty, '.' or '..' path segments.")
+    normalized = "/".join(parts)
+    if normalized.startswith("-"):
+        raise ValueError("Google Drive folder cannot start with '-'.")
+    return normalized
+
+
+def validate_single_path_segment(value: str, label: str = "name") -> str:
+    """Validate a single filename or folder segment (no separators, traversal, or control chars)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: value is empty.")
+    if value in (".", ".."):
+        raise ValueError(f"Invalid {label}: '{value}' is not allowed.")
+    if any(sep in value for sep in ("/", "\\", ":", "\x00")):
+        raise ValueError(f"Invalid {label}: path separators or ':' are not allowed.")
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError(f"Invalid {label}: control characters are not allowed.")
+    return value
 
 
 @dataclass
@@ -42,10 +89,16 @@ def ensure_data_dirs() -> None:
     DEFAULT_BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _is_valid_rclone_binary(path: Path) -> bool:
+    return path.is_file() and path.name.lower() in _VALID_RCLONE_NAMES
+
+
 def find_rclone(configured_path: str = "") -> str | None:
     """Locate rclone.exe from config, PATH, or WinGet packages directory."""
-    if configured_path and Path(configured_path).is_file():
-        return configured_path
+    if configured_path:
+        cfg_path = Path(configured_path)
+        if _is_valid_rclone_binary(cfg_path):
+            return str(cfg_path)
 
     on_path = shutil.which("rclone")
     if on_path:
@@ -66,7 +119,7 @@ def find_rclone(configured_path: str = "") -> str | None:
             candidates.append(Path(base) / "rclone" / "rclone.exe")
 
     for cand in candidates:
-        if cand.is_file():
+        if _is_valid_rclone_binary(cand):
             return str(cand)
     return None
 
@@ -89,10 +142,8 @@ def load_config() -> BackupConfig:
     defaults = asdict(BackupConfig())
     merged = {k: raw.get(k, v) for k, v in defaults.items()}
     cfg = BackupConfig(**merged)
-    if not cfg.rclone_path or not Path(cfg.rclone_path).is_file():
-        found = find_rclone()
-        if found:
-            cfg.rclone_path = found
+    if not cfg.rclone_path or not _is_valid_rclone_binary(Path(cfg.rclone_path)):
+        cfg.rclone_path = find_rclone() or ""
     return cfg
 
 
